@@ -309,6 +309,41 @@ describe('resolveAndWrite stale-address self-heal', () => {
         assert.equal(result['DB_Binary.Bool_write'].status, 'ok');
     });
 
+    it('repeats only the failed tags after a stale address, not the accepted ones', async () => {
+        const node = buildEndpoint({});
+        const writes = [];
+        let explores = 0;
+        node.client = {
+            connected: true,
+            socketAlive: true,
+            clearBrowseState() {},
+            async browseFull(options) {
+                explores++;
+                const db = options.scope.dbs[0];
+                return {
+                    symbols: db === 'DB_Cmd'
+                        ? [flatExploreSymbol('DB_Cmd.Start', '8A0E0001.A', 0x1)]
+                        : [flatExploreSymbol('DB_Set.Moved', explores <= 2 ? '8A0E0002.A' : '8A0E0002.B', 0x2)]
+                };
+            },
+            async writeValues(addresses) {
+                const list = addresses.map((a) => a.getAccessString());
+                writes.push(list);
+                return { errors: list.map((a) => (a === '8A0E0002.A' ? 0x800989000ebeffefn : 0n)) };
+            }
+        };
+
+        const result = await node.resolveAndWrite([
+            { name: 'DB_Cmd.Start', address: 'DB_Cmd.Start', datatype: 'Bool', value: true },
+            { name: 'DB_Set.Moved', address: 'DB_Set.Moved', datatype: 'Bool', value: true }
+        ]);
+
+        assert.deepEqual(writes, [['8A0E0001.A', '8A0E0002.A'], ['8A0E0002.B']]);
+        assert.deepEqual(Object.keys(result), ['DB_Cmd.Start', 'DB_Set.Moved']);
+        assert.deepEqual(result['DB_Cmd.Start'], { value: true, status: 'ok', error: '' });
+        assert.equal(result['DB_Set.Moved'].status, 'ok');
+    });
+
     it('resolveAndRead self-heals on a stale read error', async () => {
         const node = buildEndpoint({});
         const state = { clearBrowseStateCalls: 0, browseFullCalls: 0, readCalls: 0, lazyResolveCalls: 0 };
@@ -375,26 +410,32 @@ describe('resolveAndWrite stale-address self-heal', () => {
         assert.equal(state.lazyResolveCalls, 0);
     });
 
-    it('does NOT retry or clear browse state on a non-address error', async () => {
+    it('does NOT repeat the write on a non-address error, verifies the address once', async () => {
         const node = buildEndpoint({});
         const { client, state } = makeMockClient({
             exploreCatalogs: [
                 { DB1: [flatExploreSymbol('DB1.x', '8A0E0001.A')] }
             ],
-            writeErrorSequence: [0x123n]
+            writeErrorSequence: [0x123n, 0x123n]
         });
         node.client = client;
 
-        const result = await node.resolveAndWrite([
-            { name: 'DB1.x', address: 'DB1.x', datatype: 'Bool', value: true }
-        ]);
+        const tag = { name: 'DB1.x', address: 'DB1.x', datatype: 'Bool', value: true };
+        const result = await node.resolveAndWrite([tag]);
 
         assert.equal(result['DB1.x'].status, 'error', 'non-address error surfaced per tag');
         assert.equal(result['DB1.x'].value, null);
         assert.ok(result['DB1.x'].error.includes('0x123'));
-        assert.equal(state.clearBrowseStateCalls, 0, 'browse state untouched for non-address errors');
         assert.equal(state.writeAddresses.length, 1, 'no retry on non-address errors');
-        assert.equal(state.browseFullCalls, 1, 'only the initial explore');
+        // The code is not known, so the address is checked once by
+        // exploring the DB again; it did not change.
+        assert.equal(state.clearBrowseStateCalls, 1);
+        assert.equal(state.browseFullCalls, 2);
+
+        await node.resolveAndWrite([tag]);
+        assert.equal(state.writeAddresses.length, 2);
+        assert.equal(state.clearBrowseStateCalls, 1, 'not verified again right away');
+        assert.equal(state.browseFullCalls, 2);
     });
 
     it('returns an ok per-tag result on a successful write', async () => {

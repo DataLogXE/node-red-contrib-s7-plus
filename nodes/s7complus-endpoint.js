@@ -7,11 +7,17 @@ const { decodeReadValue } = require('../lib/s7plus/pvalue-codec');
 const { buildReadPayload } = require('../lib/s7plus/read-result');
 const { writeTagsEncoded } = require('../lib/s7plus/write-tags');
 const {
-    symbolRoot,
     exploreScopeForRoot,
+    symbolRoot,
     uniqueSymbolRoots,
     seedCrcCacheFromFlatSymbols
 } = require('../lib/s7plus/explore-resolve');
+const {
+    SymbolResolveCache,
+    createSymbolResolver,
+    isPlcBusyError,
+    plcErrorNumber
+} = require('../lib/s7plus/symbol-resolve-cache');
 const { NotificationBuffer } = require('../lib/s7plus/notification-buffer');
 const { SerialQueue } = require('../lib/s7plus/serial-queue');
 const { scoped } = require('../lib/s7plus/debug');
@@ -20,6 +26,7 @@ const { pathsEqual } = require('./s7complus-subscribe');
 const log = scoped('endpoint');
 
 const RECONNECT_MAX_MS = 30000;
+const ENDPOINT_CLOSED = 'Endpoint is closed';
 const WATCHDOG_MS = 10000;
 // If the user lock is held but the transport produced NO inbound bytes
 // for at least this long, the watchdog assumes a real hang and tears
@@ -183,7 +190,9 @@ module.exports = function (RED) {
         node._closing = false;
         node._reconnectTimer = null;
         node._reconnectAttempt = 0;
+        node._lastConnectError = null;
         node._watchdogTimer = null;
+        node._staleCheckTimer = null;
         node._stateListeners = new Map();
 
         // Subscription registries. _subscriptions is keyed by the owning
@@ -309,12 +318,18 @@ module.exports = function (RED) {
                 return;
             }
             deliverNotification(record, noti);
+            trackSubscriptionItemHealth(record, noti);
         });
 
         // After every successful (re)connect, (re)create all registered
         // subscriptions. On the initial connect this is a no-op until a
         // subscribe-node has registered.
         node.client.on('connect', () => {
+            // The PLC may have been loaded while the connection was down:
+            // probe symbols that were missing before again on first use.
+            // Resolved entries stay; the PLC rejects a stale one via its
+            // SymbolCRC.
+            _crcCache.clearMissing();
             if (node._subscriptions.size === 0) return;
             reestablishAllSubscriptions();
         });
@@ -331,6 +346,12 @@ module.exports = function (RED) {
                     timeout,
                     102
                 );
+                if (node._closing) {
+                    // The node was closed (redeploy) while this connect was
+                    // running: nobody would ever close this connection.
+                    try { node.client.forceDisconnect('node-close'); } catch { /* ignore */ }
+                    return new Error(ENDPOINT_CLOSED);
+                }
                 log('endpoint connect ok', { id: node.id });
                 logConnectionEvent(node, RED, config, 'connected');
                 node._setStatus('online');
@@ -343,7 +364,35 @@ module.exports = function (RED) {
             }
         };
 
-        node.ensureConnected = async (forceReconnect = false) => {
+        // Every connect attempt goes through here, so a failed one always
+        // advances the backoff and arms the timer for the next.
+        const startConnect = () => {
+            node._connectPromise = doConnect().finally(() => {
+                node._connectPromise = null;
+            });
+            node._connectPromise.then((err) => {
+                if (node._closing) return;
+                if (err) {
+                    node._lastConnectError = err;
+                    node._reconnectAttempt++;
+                    scheduleReconnect();
+                } else {
+                    node._reconnectAttempt = 0;
+                }
+            });
+            return node._connectPromise;
+        };
+
+        /**
+         * @param {boolean} [forceReconnect] drop the connection first
+         * @param {boolean} [scheduled] the call of the reconnect timer
+         */
+        node.ensureConnected = async (forceReconnect = false, scheduled = false) => {
+            // A closed node (redeploy, removed) must not open a connection
+            // any more: an operation that was still running when the node
+            // was closed would otherwise reconnect on its retry and leave a
+            // connection on the PLC that nothing closes again.
+            if (node._closing) throw new Error(ENDPOINT_CLOSED);
             // Only forceDisconnect when there is no in-flight connect.
             // Otherwise two callers racing into ensureConnected(true)
             // would tear down each other's reconnect mid-handshake and
@@ -359,9 +408,19 @@ module.exports = function (RED) {
             }
             if (node.client.connected) return;
             if (!node._connectPromise) {
-                node._connectPromise = doConnect().finally(() => {
-                    node._connectPromise = null;
-                });
+                // After a failed attempt only the reconnect timer starts the
+                // next one, with its backoff (1 s doubling to 30 s). Reads
+                // and writes that arrive in between fail at once with the
+                // error of that attempt. Without this every call opened a
+                // connection of its own: a PLC that refuses or cannot serve
+                // the client got a TLS handshake per read cycle. A connection
+                // that was lost while online is not affected, the first
+                // attempt after the loss starts at once.
+                if (node._reconnectAttempt > 0 && !scheduled) {
+                    scheduleReconnect();
+                    throw new Error(node._lastConnectError ? node._lastConnectError.message : 'Not connected');
+                }
+                startConnect();
             }
             const err = await node._connectPromise;
             if (err) throw err;
@@ -376,16 +435,11 @@ module.exports = function (RED) {
             if (node._reconnectAttempt > 0) {
                 node._setStatus('connecting', `reconnect #${node._reconnectAttempt} in ${Math.round(delay / 1000)}s\u2026`);
             }
-            node._reconnectTimer = setTimeout(async () => {
+            node._reconnectTimer = setTimeout(() => {
                 node._reconnectTimer = null;
                 if (node._closing) return;
-                try {
-                    await node.ensureConnected();
-                    node._reconnectAttempt = 0;
-                } catch {
-                    node._reconnectAttempt++;
-                    scheduleReconnect();
-                }
+                // A failed attempt schedules the next one itself.
+                node.ensureConnected(false, true).catch(() => {});
             }, delay);
         };
 
@@ -464,35 +518,21 @@ module.exports = function (RED) {
             }
         }
 
-        // --- CRC resolution cache ---
-        const CRC_CACHE_TTL_MS = 5 * 60 * 1000;
-        // Address/symbol-related PLC errors that mean the cached address is
-        // stale: the symbol was deleted or moved to a new address (PLC
-        // program changed). Both warrant the same self-heal: clear the
-        // browse-state + CRC cache, re-explore affected DB/area, and retry
-        // once. 0x...12cbffef = CRC mismatch, 0x...0ebeffef =
-        // address/object no longer valid.
-        const ADDR_STALE_HEX = ['8009890012cbffef', '800989000ebeffef'];
-        const _crcCache = new Map();
-
-        function crcCacheGet(symbolPath) {
-            const entry = _crcCache.get(symbolPath);
-            if (!entry) return null;
-            if (Date.now() - entry.resolvedAt > CRC_CACHE_TTL_MS) {
-                _crcCache.delete(symbolPath);
-                return null;
-            }
-            return entry;
-        }
+        // --- Symbol resolution cache ---
+        // Resolved symbols (address + SymbolCRC + datatype) and the symbols
+        // the PLC did not export; expiry policy in symbol-resolve-cache.js.
+        // A PLC error on a resolved symbol can mean that its address is
+        // stale (PLC program changed). The endpoint does not interpret the
+        // error code, which differs from firmware to firmware: it resolves
+        // the DB again and compares (reResolveAfterPlcError).
+        const _crcCache = new SymbolResolveCache();
+        const _symbolResolver = createSymbolResolver({
+            cache: _crcCache,
+            exploreRoot: (root) => node.browseFull({ scope: exploreScopeForRoot(root) })
+        });
 
         function crcCacheSet(symbolPath, address, symbolCrc, datatype) {
-            _crcCache.set(symbolPath, { address, symbolCrc, datatype, resolvedAt: Date.now() });
-        }
-
-        function crcCacheInvalidateAll() {
-            _crcCache.clear();
-            // Declared string lengths belong to the same PLC program state.
-            node._stringLenCache.clear();
+            _crcCache.set(symbolPath, address, symbolCrc, datatype);
         }
 
         node.browseFull = (options) => withReconnect(async () => {
@@ -501,69 +541,109 @@ module.exports = function (RED) {
             return result;
         }, 'browseFull');
 
+        // A PLC error that is worth checking against the PLC program:
+        // everything the PLC answers except "busy" (download in progress).
+        // Local errors (e.g. a value that cannot be encoded) say nothing
+        // about the address.
+        const isVerifiablePlcError = (error) => /^PLC: /.test(error || '') && !isPlcBusyError(error);
+
+        const resolvedKey = (e) => (!e || e.error
+            ? `!${(e && e.error) || ''}`
+            : `${e.address}|${(e.symbolCrc || 0) >>> 0}|${e.datatype || ''}`);
+
         /**
-         * True when an error signals that a cached address is stale (symbol
-         * deleted or moved to a new address). Checks both the raw per-item
-         * PLC codes (err.writeErrorCodes, BigInt) and the error message so
-         * it works for read errors (message-only) and write errors (codes).
+         * The PLC answered resolved symbols with an error. It may be a stale
+         * address (PLC program changed); which code a PLC uses for that
+         * differs from firmware to firmware. So instead of reading the code,
+         * check the facts: explore the DBs of the failed symbols again and
+         * compare. A symbol that now resolves differently (other address,
+         * SymbolCRC or datatype, or gone) was stale: the caller repeats the
+         * access with the returned entries. When nothing changed, the error
+         * has another cause; the same DB and error are then not verified
+         * again before a backoff has passed
+         * (SymbolResolveCache.markVerifyUnchanged).
+         * @param {string} what - 'read' or 'write', for the messages
+         * @param {string[]} symbols
+         * @param {object[]} entries - what the failed access was made with
+         * @param {object} result - read/write payload keyed by keyOf(i)
+         * @param {(i: number) => string} keyOf
+         * @returns {Promise<object[]|null>} fresh entries when at least one
+         *   failed symbol resolves differently now, else null
          */
-        function isAddressStaleError(err) {
-            if (!err) return false;
-            const codes = err.writeErrorCodes;
-            if (Array.isArray(codes)) {
-                for (const c of codes) {
-                    if (!c) continue;
-                    const hex = c.toString(16);
-                    if (ADDR_STALE_HEX.some(h => hex.includes(h))) return true;
-                }
+        async function reResolveAfterPlcError(what, symbols, entries, result, keyOf) {
+            const candidates = [];
+            for (let i = 0; i < symbols.length; i++) {
+                if (!entries[i] || entries[i].error) continue;
+                const r = result[keyOf(i)];
+                if (!r || r.status !== 'error' || !isVerifiablePlcError(r.error)) continue;
+                const root = symbolRoot(symbols[i]);
+                if (_crcCache.isVerifySuppressed(root, r.error)) continue;
+                candidates.push({ i, root, error: r.error, before: resolvedKey(entries[i]) });
             }
-            const msg = err.message || '';
-            return ADDR_STALE_HEX.some(h => msg.includes(h));
+            if (candidates.length === 0) return null;
+
+            const roots = [...new Set(candidates.map((c) => c.root))];
+            log(`${what}: verifying PLC error by re-resolving`, { roots, errors: [...new Set(candidates.map((c) => c.error))] });
+            // Explores the roots again unless that was done a moment ago
+            // (a parallel access that failed the same way); a subscription
+            // check that follows uses this explore as well.
+            forgetRootsOf(candidates.map((c) => symbols[c.i]));
+
+            let fresh;
+            try {
+                fresh = await resolveSymbolsBatch(symbols);
+            } catch (e) {
+                // Could not explore (e.g. connection lost): nothing verified.
+                for (const c of candidates) _crcCache.markVerifyUnchanged(c.root, c.error);
+                log(`${what}: verification explore failed`, { msg: e.message });
+                return null;
+            }
+
+            const changed = candidates.filter((c) => resolvedKey(fresh[c.i]) !== c.before);
+            const changedRoots = new Set(changed.map((c) => c.root));
+            for (const c of candidates) {
+                if (!changedRoots.has(c.root)) _crcCache.markVerifyUnchanged(c.root, c.error);
+            }
+            if (changed.length === 0) return null;
+
+            for (const root of changedRoots) _crcCache.clearVerifyOfRoot(root);
+            const names = changed.map((c) => symbols[c.i]);
+            const codes = [...new Set(changed.map((c) => {
+                const n = plcErrorNumber(c.error);
+                return n === null ? c.error : `${c.error}, error number ${n}`;
+            }))];
+            node.warn(`Stale address on ${names.length} ${what === 'write' ? 'write ' : ''}symbol(s) — PLC program changed. Resolved the DB/area again and using the fresh addresses. ${codes.slice(0, 3).join('; ')}. Affected: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ' ...' : ''}`);
+            log(`${what}: stale address, PLC program changed`, { symbols: names, codes });
+            // Declared string lengths belong to the same PLC program state.
+            node._stringLenCache.clear();
+            // Subscriptions were created with addresses of the old program.
+            requestStaleCheckOfAllSubscriptions();
+            return fresh;
+        }
+
+        /**
+         * After the repeated access of a verification: errors that are
+         * still there are not explained by the address.
+         */
+        function noteUnverifiedErrors(symbols, entries, result, keyOf) {
+            for (let i = 0; i < symbols.length; i++) {
+                if (!entries[i] || entries[i].error) continue;
+                const r = result[keyOf(i)];
+                if (!r || r.status !== 'error' || !isVerifiablePlcError(r.error)) continue;
+                _crcCache.markVerifyUnchanged(symbolRoot(symbols[i]), r.error);
+            }
         }
 
         /**
          * Resolve a batch of symbols via the CRC cache. Cache misses trigger
          * one scoped browseFull per affected DB or memory area; the entire
-         * explore result is seeded into _crcCache before re-lookup.
+         * explore result is seeded into _crcCache before re-lookup. Symbols
+         * the explore did not export are remembered as missing and answered
+         * from the cache until they expire (see symbol-resolve-cache.js).
          * Returns one entry per symbol (same order as input).
          */
-        async function resolveSymbolsBatch(symbols) {
-            const entries = new Array(symbols.length);
-            const uncachedIndices = [];
-
-            for (let i = 0; i < symbols.length; i++) {
-                const cached = crcCacheGet(symbols[i]);
-                if (cached) {
-                    entries[i] = cached;
-                } else {
-                    uncachedIndices.push(i);
-                }
-            }
-
-            if (uncachedIndices.length > 0) {
-                const uncachedPaths = uncachedIndices.map(i => symbols[i]);
-
-                for (const root of uniqueSymbolRoots(uncachedPaths)) {
-                    await node.browseFull({ scope: exploreScopeForRoot(root) });
-                }
-
-                for (const idx of uncachedIndices) {
-                    const symbol = symbols[idx];
-                    const root = symbolRoot(symbol);
-                    const cached = crcCacheGet(symbol);
-                    if (cached) {
-                        entries[idx] = cached;
-                    } else {
-                        entries[idx] = {
-                            address: null,
-                            symbolCrc: 0,
-                            error: `Symbol '${symbol}' was not exported by explore of ${root}`
-                        };
-                    }
-                }
-            }
-
-            return entries;
+        function resolveSymbolsBatch(symbols) {
+            return _symbolResolver.resolveBatch(symbols);
         }
 
         // ---------- SUBSCRIPTIONS ----------
@@ -589,7 +669,9 @@ module.exports = function (RED) {
             }
             record.resolveErrors = resolveErrors;
             if (items.length === 0) {
-                throw new Error(`No resolvable symbols to subscribe (${Object.keys(resolveErrors).join(', ')})`);
+                const err = new Error(`No resolvable symbols to subscribe (${Object.keys(resolveErrors).join(', ')})`);
+                err.unresolvable = true;
+                throw err;
             }
 
             // Width guard: a single oversized subscription crashed the PLC
@@ -615,10 +697,19 @@ module.exports = function (RED) {
             } catch (e) {
                 const m = /returnValue=0x([0-9a-f]+)/i.exec(e.message || '');
                 const hint = m ? describeSubscriptionError(m[1]) : null;
+                // The PLC refused the items for a reason that is not known:
+                // the cached addresses may be stale (PLC program changed).
+                // The retry must not use them unchecked.
+                if (m && !hint) record.reResolveBeforeRetry = true;
                 throw hint ? new Error(`${e.message} - ${hint}`) : e;
             }
             record.subscriptionObjectId = result.subscriptionObjectId;
             record.refToName = result.refToName;
+            // What this subscription was created with, to tell later whether
+            // a fresh resolve of its symbols differs (stale-item heal).
+            record.itemKeys = subscriptionItemKeys(record.symbols, entries);
+            record.erroredItems = new Set();
+            record.staleCheckPending = false;
             node._subsByObjId.set(result.subscriptionObjectId, record);
 
             // Replay notifications that raced the CreateObject response
@@ -628,6 +719,10 @@ module.exports = function (RED) {
             const buffered = node._pendingNotifications.drain(result.subscriptionObjectId);
             for (const noti of buffered) {
                 deliverNotification(record, noti);
+                // The snapshot is also what reports a stale item (cached
+                // address, PLC loaded while the connection was down), and
+                // the PLC reports it only once.
+                trackSubscriptionItemHealth(record, noti);
             }
             if (buffered.length) {
                 log('replayed buffered notifications', { id: node.id, subscriptionObjectId: result.subscriptionObjectId, count: buffered.length });
@@ -638,6 +733,20 @@ module.exports = function (RED) {
         // doubling up to 5 min. Driven by the watchdog tick.
         const ESTABLISH_RETRY_BASE_MS = 10000;
         const ESTABLISH_RETRY_MAX_MS = 5 * 60 * 1000;
+        // Retry interval while the only problem is a symbol the PLC does
+        // not export (yet). No growing backoff: the retry resolves through
+        // the missing-symbol cache and only that decides when the DB is
+        // explored again (see symbol-resolve-cache.js). A symbol that is
+        // downloaded later joins its subscription about a minute later.
+        const RESOLVE_RETRY_MS = ESTABLISH_RETRY_BASE_MS;
+        // A burst of item errors (one per item of a reloaded DB) and the
+        // read path noticing the same PLC program change lead to one check.
+        const STALE_CHECK_DEBOUNCE_MS = 1000;
+        // Subscriptions on the same DB that are checked in one go share
+        // its explore, and a check that follows a read or write that found
+        // a changed PLC program uses what that just explored.
+        const STALE_ROOT_FRESH_MS = 5000;
+        const _staleRootForgottenAt = new Map();
 
         function resetEstablishRetry(record) {
             record.lastEstablishError = null;
@@ -645,7 +754,8 @@ module.exports = function (RED) {
             record.nextEstablishRetryAt = 0;
         }
 
-        // Advance the per-record backoff and arm the next retry slot.
+        // A subscription could not be created: advance the per-record
+        // backoff and arm the next retry slot.
         function scheduleEstablishRetry(record, errorMsg) {
             if (errorMsg) record.lastEstablishError = errorMsg;
             record.establishRetryCount = (record.establishRetryCount || 0) + 1;
@@ -657,6 +767,176 @@ module.exports = function (RED) {
             return delay;
         }
 
+        // The only problem is symbols the PLC does not export (yet): look
+        // again after a fixed interval. This is not a failure, so it does
+        // not touch the backoff: a real failure after an hour of waiting
+        // for a symbol still gets its first retry after 10 s.
+        function scheduleResolveRetry(record, errorMsg) {
+            if (errorMsg) record.lastEstablishError = errorMsg;
+            record.establishRetryCount = 0;
+            record.nextEstablishRetryAt = Date.now() + RESOLVE_RETRY_MS;
+            return RESOLVE_RETRY_MS;
+        }
+
+        /**
+         * symbol -> "address|SymbolCRC" for every symbol that resolved.
+         * @param {string[]} symbols
+         * @param {object[]} entries - result of resolveSymbolsBatch
+         * @returns {Map<string, string>}
+         */
+        function subscriptionItemKeys(symbols, entries) {
+            const keys = new Map();
+            for (let i = 0; i < symbols.length; i++) {
+                const e = entries[i];
+                if (e && !e.error) keys.set(symbols[i], `${e.address}|${(e.symbolCrc || 0) >>> 0}`);
+            }
+            return keys;
+        }
+
+        // Delete the PLC subscription of a record and create it again from
+        // a fresh resolve of its symbols. Outcome via the status callback.
+        async function recreateSubscription(record, logLabel) {
+            node._subsByObjId.delete(record.subscriptionObjectId);
+            try {
+                await node.client.deleteSubscription(record.subscriptionObjectId);
+            } catch (e) {
+                log(`${logLabel} delete failed`, { id: node.id, msg: e.message });
+            }
+            node._pendingNotifications.discard(record.subscriptionObjectId);
+            record.subscriptionObjectId = 0;
+            record.refToName = null;
+            await tryEstablish(record);
+        }
+
+        /**
+         * Make the next resolve of these symbols explore their DBs again,
+         * unless that was just done (the root forgotten for another
+         * subscription or after a PLC error of a read or write).
+         * @param {string[]} symbols
+         */
+        function forgetRootsOf(symbols) {
+            const now = Date.now();
+            let forgot = false;
+            for (const root of uniqueSymbolRoots(symbols)) {
+                if (now - (_staleRootForgottenAt.get(root) || 0) <= STALE_ROOT_FRESH_MS) continue;
+                _staleRootForgottenAt.set(root, now);
+                _crcCache.forgetRoot(root);
+                forgot = true;
+            }
+            if (forgot) {
+                node.client.clearBrowseState();
+                _symbolResolver.reset();
+            }
+        }
+
+        function armStaleCheck() {
+            if (node._closing || node._staleCheckTimer) return;
+            node._staleCheckTimer = setTimeout(() => {
+                node._staleCheckTimer = null;
+                retryFailedSubscriptions().catch((e) => {
+                    log('subscription stale check failed', { id: node.id, msg: e.message });
+                });
+            }, STALE_CHECK_DEBOUNCE_MS);
+            if (node._staleCheckTimer.unref) node._staleCheckTimer.unref();
+        }
+
+        /**
+         * Follow the per-item state of a subscription. The PLC reports an
+         * item whose variable was deleted, retyped or moved by a download
+         * with an error code and sends no further values for it; nothing
+         * else tells a subscription that the PLC program changed.
+         */
+        function trackSubscriptionItemHealth(record, noti) {
+            if (!record.refToName || !record.erroredItems) return;
+            let newError = false;
+            if (noti.errors && noti.errors.size) {
+                for (const ref of noti.errors.keys()) {
+                    const info = record.refToName.get(ref);
+                    if (!info || record.erroredItems.has(info.name)) continue;
+                    record.erroredItems.add(info.name);
+                    newError = true;
+                }
+            }
+            const retried = record.staleRetryKeys;
+            if ((record.erroredItems.size || (retried && retried.size)) && noti.values && noti.values.size) {
+                // An item that delivers a value again is healthy.
+                for (const ref of noti.values.keys()) {
+                    const info = record.refToName.get(ref);
+                    if (!info) continue;
+                    record.erroredItems.delete(info.name);
+                    if (retried) retried.delete(info.name);
+                }
+            }
+            if (record.staleCheckCount && record.erroredItems.size === 0 && !newError
+                && !record.staleCheckPending && noti.values && noti.values.size) {
+                record.staleCheckCount = 0;
+            }
+            if (newError) {
+                record.staleCheckPending = true;
+                armStaleCheck();
+            }
+        }
+
+        // The read/write path detected a PLC program change.
+        function requestStaleCheckOfAllSubscriptions() {
+            let any = false;
+            for (const record of node._subscriptions.values()) {
+                if (!record.subscriptionObjectId) continue;
+                record.staleCheckPending = true;
+                record.nextStaleCheckAt = 0;
+                any = true;
+            }
+            if (any) armStaleCheck();
+        }
+
+        /**
+         * Check an established subscription against the current PLC program
+         * after an item error or a detected program change: explore the DBs
+         * of its symbols again and recreate the subscription when a symbol
+         * now resolves differently (other address or SymbolCRC, gone, new),
+         * or when an item in error resolves and was not yet retried with
+         * exactly that address. Otherwise the subscription stays untouched:
+         * recreating it could not change anything. Checks of a record are
+         * spaced by a backoff (10 s doubling up to 5 min) that restarts
+         * once all items deliver values again.
+         */
+        async function tryHealStaleItems(record) {
+            record.staleCheckPending = false;
+            record.staleCheckCount = (record.staleCheckCount || 0) + 1;
+            record.nextStaleCheckAt = Date.now() + Math.min(
+                ESTABLISH_RETRY_BASE_MS * Math.pow(2, record.staleCheckCount - 1),
+                ESTABLISH_RETRY_MAX_MS
+            );
+            try {
+                forgetRootsOf(record.symbols);
+                const entries = await resolveSymbolsBatch(record.symbols);
+                const fresh = subscriptionItemKeys(record.symbols, entries);
+                const before = record.itemKeys || new Map();
+                const changed = record.symbols.filter((s) => fresh.get(s) !== before.get(s));
+                const retried = record.staleRetryKeys || (record.staleRetryKeys = new Map());
+                const errored = [...(record.erroredItems || [])];
+                const retry = errored.filter((s) => fresh.has(s) && retried.get(s) !== fresh.get(s));
+                if (changed.length === 0 && retry.length === 0) return;
+
+                const affected = [...new Set([...changed, ...retry])];
+                node.warn(`Stale subscription item(s) on ${affected.length} symbol(s) — PLC program changed. Re-resolving and recreating the subscription. Affected: ${affected.slice(0, 5).join(', ')}${affected.length > 5 ? ' ...' : ''}`);
+                log('stale subscription heal: recreating subscription', {
+                    id: node.id,
+                    owner: record.ownerNodeId,
+                    changed,
+                    retry
+                });
+                for (const s of errored) {
+                    if (fresh.has(s)) retried.set(s, fresh.get(s));
+                }
+                await recreateSubscription(record, 'stale heal');
+            } catch (e) {
+                // E.g. connection lost during the explore: the reconnect
+                // recreates all subscriptions anyway.
+                log('stale subscription heal failed', { id: node.id, owner: record.ownerNodeId, msg: e.message });
+            }
+        }
+
         // Establish a single subscription and report the outcome to its owner
         // via the status callback. Never throws (errors surface as status).
         async function tryEstablish(record) {
@@ -665,6 +945,10 @@ module.exports = function (RED) {
                 return;
             }
             try {
+                if (record.reResolveBeforeRetry) {
+                    record.reResolveBeforeRetry = false;
+                    forgetRootsOf(record.symbols);
+                }
                 await establishSubscription(record);
                 if (Object.keys(record.resolveErrors || {}).length === 0) {
                     resetEstablishRetry(record);
@@ -673,7 +957,7 @@ module.exports = function (RED) {
                     // (e.g. not downloaded to the PLC yet). Keep the healthy
                     // subscription but arm the heal retry so the missing
                     // symbols are re-probed by the watchdog.
-                    scheduleEstablishRetry(record);
+                    scheduleResolveRetry(record);
                 }
                 if (record.callback) {
                     record.callback({
@@ -684,7 +968,9 @@ module.exports = function (RED) {
                     });
                 }
             } catch (e) {
-                const delay = scheduleEstablishRetry(record, e.message);
+                const delay = e.unresolvable
+                    ? scheduleResolveRetry(record, e.message)
+                    : scheduleEstablishRetry(record, e.message);
                 log('establish subscription failed', {
                     id: node.id,
                     owner: record.ownerNodeId,
@@ -696,24 +982,23 @@ module.exports = function (RED) {
         }
 
         /**
-         * Heal a partially established subscription: re-probe ONLY the
-         * previously unresolvable symbols against a fresh PLC layout. The
-         * healthy subscription is recreated only when at least one of them
-         * became resolvable (e.g. after a TIA download) — otherwise it
-         * stays untouched and the backoff advances (no subscription churn).
+         * Heal a partially established subscription: resolve ONLY the
+         * previously unresolvable symbols again. The healthy subscription
+         * is recreated only when at least one of them became resolvable
+         * (e.g. after a TIA download) — otherwise it stays untouched (no
+         * subscription churn). The resolve goes through the missing-symbol
+         * cache, which paces the explores (one per DB and re-probe
+         * interval, shared with reads and writes), so this check is cheap
+         * and runs every RESOLVE_RETRY_MS.
          */
         async function tryHealPartialResolve(record) {
             const failedPaths = Object.keys(record.resolveErrors || {});
             if (failedPaths.length === 0) return;
             try {
-                // The failed symbols were resolved against the cached browse
-                // tree; only a fresh walk can see a changed PLC program.
-                // Bounded by the backoff (at most every 10 s .. 5 min).
-                node.client.clearBrowseState();
                 const entries = await resolveSymbolsBatch(failedPaths);
                 const improved = entries.some((e) => e && !e.error);
                 if (!improved) {
-                    scheduleEstablishRetry(record);
+                    scheduleResolveRetry(record);
                     return;
                 }
                 log('partial resolve heal: recreating subscription', {
@@ -721,16 +1006,7 @@ module.exports = function (RED) {
                     owner: record.ownerNodeId,
                     healedCandidates: failedPaths.length
                 });
-                node._subsByObjId.delete(record.subscriptionObjectId);
-                try {
-                    await node.client.deleteSubscription(record.subscriptionObjectId);
-                } catch (e) {
-                    log('partial heal delete failed', { id: node.id, msg: e.message });
-                }
-                node._pendingNotifications.discard(record.subscriptionObjectId);
-                record.subscriptionObjectId = 0;
-                record.refToName = null;
-                await tryEstablish(record);
+                await recreateSubscription(record, 'partial heal');
             } catch (e) {
                 scheduleEstablishRetry(record, e.message);
                 log('partial resolve heal failed', { id: node.id, owner: record.ownerNodeId, msg: e.message });
@@ -750,6 +1026,11 @@ module.exports = function (RED) {
                 await node._subOpQueue.run(record.ownerNodeId, async () => {
                     if (!node.client.connected) return;
                     if (!node._subscriptions.has(record.ownerNodeId)) return;
+                    if (record.subscriptionObjectId && record.staleCheckPending
+                        && (record.nextStaleCheckAt || 0) <= Date.now()) {
+                        await tryHealStaleItems(record);
+                        return;
+                    }
                     if ((record.nextEstablishRetryAt || 0) > Date.now()) return;
                     if (!record.subscriptionObjectId) {
                         await tryEstablish(record);
@@ -769,6 +1050,10 @@ module.exports = function (RED) {
                     // Fresh session, fresh chances: drop any backoff carried
                     // over from establish failures on the previous connection.
                     resetEstablishRetry(record);
+                    record.staleCheckPending = false;
+                    record.staleCheckCount = 0;
+                    record.nextStaleCheckAt = 0;
+                    record.staleRetryKeys = null;
                     await tryEstablish(record);
                 });
             }
@@ -881,7 +1166,8 @@ module.exports = function (RED) {
         /**
          * Resolve symbolic paths, compute CRC, perform a CRC-secured read.
          * Uses the CRC cache; misses trigger scoped explore per DB/area.
-         * On CRC-Mismatch error: invalidate cache, re-explore, retry once.
+         * On a PLC error: resolve the DB again; when a symbol resolves
+         * differently (PLC program changed), repeat the read once.
          * @param {string[]} symbols - symbolic paths like "DB1.readings[0]"
          * @returns {object} keyed by symbol path
          */
@@ -913,31 +1199,14 @@ module.exports = function (RED) {
                 return Object.assign(resolveErrors, readResult);
             };
 
-            let entries = await resolveSymbolsBatch(symbols);
+            const entries = await resolveSymbolsBatch(symbols);
             const result = await doRead(entries);
 
-            const mismatchIndices = [];
-            for (let i = 0; i < symbols.length; i++) {
-                const r = result[symbols[i]];
-                if (r && r.status === 'error' && r.error
-                    && isAddressStaleError({ message: r.error })) {
-                    mismatchIndices.push(i);
-                }
-            }
-
-            if (mismatchIndices.length === 0) return result;
-
-            const mismatchSymbols = mismatchIndices.map(i => symbols[i]);
-            node.warn(`Stale address on ${mismatchSymbols.length} symbol(s) — symbol may have moved or PLC program changed. Clearing cache and re-exploring affected DB/area. Affected: ${mismatchSymbols.slice(0, 5).join(', ')}${mismatchSymbols.length > 5 ? ' ...' : ''}`);
-            log('resolveAndRead stale address, retrying', { symbols: mismatchSymbols });
-
-            // Clear browse state and CRC cache so re-explore picks up the
-            // fresh PLC layout and moved symbol addresses.
-            node.client.clearBrowseState();
-            crcCacheInvalidateAll();
-
-            entries = await resolveSymbolsBatch(symbols);
-            return doRead(entries);
+            const fresh = await reResolveAfterPlcError('read', symbols, entries, result, (i) => symbols[i]);
+            if (!fresh) return result;
+            const retried = await doRead(fresh);
+            noteUnverifiedErrors(symbols, fresh, retried, (i) => symbols[i]);
+            return retried;
         };
 
 
@@ -977,7 +1246,7 @@ module.exports = function (RED) {
 
             // Per-item PLC errors are no longer thrown: writeTags now mirrors
             // readTags and returns a per-tag result keyed by name with
-            // { value, status, error }. Stale-address self-heal in
+            // { value, status, error }. The stale-address handling in
             // resolveAndWrite inspects these statuses instead of catching.
             //
             // String / WString targets are written with their declared
@@ -992,19 +1261,23 @@ module.exports = function (RED) {
         /**
          * Resolve symbolic tags to hex address + CRC, then perform a
          * CRC-secured write. Mirror of resolveAndRead so the write path
-         * gets the same symbol resolution and self-healing behaviour.
-         * On CRC mismatch: invalidate the cache, re-explore, retry once.
+         * gets the same symbol resolution and the same handling of a
+         * changed PLC program (see resolveAndRead). The repeated write
+         * carries only the tags that failed: a tag the PLC accepted must
+         * not be written twice (e.g. a command bit the PLC program has
+         * already reset).
          * @param {Array} tags - `{ name?, address (symbolic), value, datatype? }`
          */
         node.resolveAndWrite = async (tags) => {
             const symbols = tags.map(t => t.address);
             const keyOf = (t) => t.name || t.address;
 
-            const doWrite = async (entries) => {
+            const doWrite = async (entries, only = null) => {
                 const writable = [];
                 const resolveErrors = {};
 
                 for (let i = 0; i < entries.length; i++) {
+                    if (only && !only.has(i)) continue;
                     if (entries[i].error) {
                         resolveErrors[keyOf(tags[i])] = {
                             value: null,
@@ -1028,31 +1301,19 @@ module.exports = function (RED) {
                 return Object.assign(resolveErrors, writeResult);
             };
 
-            let entries = await resolveSymbolsBatch(symbols);
+            const entries = await resolveSymbolsBatch(symbols);
             const result = await doWrite(entries);
 
-            const mismatchIndices = [];
+            const fresh = await reResolveAfterPlcError('write', symbols, entries, result, (i) => keyOf(tags[i]));
+            if (!fresh) return result;
+            const failed = new Set();
             for (let i = 0; i < tags.length; i++) {
                 const r = result[keyOf(tags[i])];
-                if (r && r.status === 'error' && r.error
-                    && isAddressStaleError({ message: r.error })) {
-                    mismatchIndices.push(i);
-                }
+                if (!r || r.status !== 'ok') failed.add(i);
             }
-
-            if (mismatchIndices.length === 0) return result;
-
-            const mismatchSymbols = mismatchIndices.map(i => symbols[i]);
-            node.warn(`Stale address on ${mismatchSymbols.length} write symbol(s) — symbol may have moved or PLC program changed. Clearing cache and re-exploring affected DB/area. Affected: ${mismatchSymbols.slice(0, 5).join(', ')}${mismatchSymbols.length > 5 ? ' ...' : ''}`);
-            log('resolveAndWrite stale address, retrying', { symbols: mismatchSymbols });
-
-            // Clear browse state and CRC cache so re-explore picks up the
-            // fresh PLC layout and the symbol's new address.
-            node.client.clearBrowseState();
-            crcCacheInvalidateAll();
-
-            entries = await resolveSymbolsBatch(symbols);
-            return doWrite(entries);
+            const retried = await doWrite(fresh, failed);
+            noteUnverifiedErrors(symbols, fresh, retried, (i) => keyOf(tags[i]));
+            return Object.assign(result, retried);
         };
 
         node.on('close', (_removed, done) => {
@@ -1066,22 +1327,19 @@ module.exports = function (RED) {
                 clearInterval(node._watchdogTimer);
                 node._watchdogTimer = null;
             }
+            if (node._staleCheckTimer) {
+                clearTimeout(node._staleCheckTimer);
+                node._staleCheckTimer = null;
+            }
             node.client.forceDisconnect('node-close');
             done();
         });
 
         if (config.address) {
-            node._connectPromise = doConnect().finally(() => {
-                node._connectPromise = null;
-            });
-            node._connectPromise.then((err) => {
-                if (err) {
-                    node._reconnectAttempt = 1;
-                    scheduleReconnect();
-                }
-            });
+            startConnect();
             let watchdogBusy = false;
-            node._watchdogTimer = setInterval(async () => {
+            // Exposed for tests.
+            node._watchdogTick = async () => {
                 if (node._closing || watchdogBusy) return;
                 watchdogBusy = true;
                 try {
@@ -1102,6 +1360,7 @@ module.exports = function (RED) {
                     // op is itself proof of liveness. If the lock has been
                     // held without ANY inbound PDU for more than the hang
                     // threshold, treat it as a real hang and force reconnect.
+                    let trafficFlowing = false;
                     if (node.client.userLockBusy) {
                         const sinceLastResponse = Date.now() - node.client.lastResponseAt;
                         if (sinceLastResponse > WATCHDOG_HANG_NO_RESPONSE_MS) {
@@ -1115,35 +1374,44 @@ module.exports = function (RED) {
                                 thresholdMs: WATCHDOG_HANG_NO_RESPONSE_MS
                             });
                             try { node.client.forceDisconnect('watchdog-stuck'); } catch { /* ignore */ }
-                        } else {
-                            log('watchdog: skip (lock busy, traffic flowing)', () => [{
-                                id: node.id,
-                                op: node.client.userOpInFlight,
-                                sinceLastResponseMs: sinceLastResponse
-                            }]);
+                            return;
                         }
-                        return;
+                        log('watchdog: skip ping (lock busy, traffic flowing)', () => [{
+                            id: node.id,
+                            op: node.client.userOpInFlight,
+                            sinceLastResponseMs: sinceLastResponse
+                        }]);
+                        // One long operation: wait for it. Many short ones in
+                        // a row (cyclic reads that take most of their cycle)
+                        // keep the lock busy at every tick: the subscription
+                        // retries below must not wait for a gap that never
+                        // comes, they queue behind the running operation.
+                        if (Date.now() - node.client.userOpStartedAt > WATCHDOG_MS) return;
+                        trafficFlowing = true;
                     }
-                    try {
-                        await node.client.ping();
-                    } catch {
-                        if (node._closing) return;
-                        log('watchdog: ping failed, forcing reconnect', { id: node.id });
-                        try { node.client.forceDisconnect('watchdog-ping'); } catch { /* ignore */ }
-                        return;
+                    if (!trafficFlowing) {
+                        try {
+                            await node.client.ping();
+                        } catch {
+                            if (node._closing) return;
+                            log('watchdog: ping failed, forcing reconnect', { id: node.id });
+                            try { node.client.forceDisconnect('watchdog-ping'); } catch { /* ignore */ }
+                            return;
+                        }
                     }
                     // Connection is healthy: give subscriptions that failed to
                     // establish (resolve error, PLC limit) another chance,
                     // honoring their per-record backoff.
                     try {
-                        await retryFailedSubscriptions();
+                        await node._retryFailedSubscriptions();
                     } catch (e) {
                         log('watchdog: subscription retry failed', { id: node.id, msg: e.message });
                     }
                 } finally {
                     watchdogBusy = false;
                 }
-            }, WATCHDOG_MS);
+            };
+            node._watchdogTimer = setInterval(node._watchdogTick, WATCHDOG_MS);
         } else {
             node._setStatus('offline', 'no address');
         }

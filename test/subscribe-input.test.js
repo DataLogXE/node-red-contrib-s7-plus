@@ -3,6 +3,7 @@
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
+const { MISSING_TTL_MS } = require('../lib/s7plus/symbol-resolve-cache');
 const {
     resolveSubscribePaths,
     pathsEqual,
@@ -421,6 +422,7 @@ describe('subscribe deploy persistence', () => {
                     node.on = ee.on.bind(ee);
                     node.emit = ee.emit.bind(ee);
                     node.removeListener = ee.removeListener.bind(ee);
+                    node.listeners = ee.listeners.bind(ee);
                     node.id = 'sub1';
                     node.status = (s) => { node._status = s; };
                     node.error = (e) => { node._error = e; };
@@ -437,7 +439,7 @@ describe('subscribe deploy persistence', () => {
                         });
                     }
                 },
-                getNode() { return endpointMock; },
+                getNode(id) { return typeof endpointMock === 'function' ? endpointMock(id) : endpointMock; },
                 registerType(_name, ctor) { Ctor = ctor; }
             }
         };
@@ -451,10 +453,19 @@ describe('subscribe deploy persistence', () => {
         });
     }
 
+    // Close the node the way Node-RED does (Node.prototype.close): a handler
+    // gets (removed, done) only when it declares exactly two parameters, one
+    // declared parameter gets (done), none is called without arguments.
     function runClose(node, removed) {
-        return new Promise((resolve) => {
-            node.emit('close', removed, resolve);
-        });
+        return Promise.all(node.listeners('close').map((handler) => {
+            if (handler.length === 0) {
+                handler.call(node);
+                return null;
+            }
+            return new Promise((resolve) => {
+                handler.apply(node, handler.length === 2 ? [!!removed, resolve] : [resolve]);
+            });
+        }));
     }
 
     function makeEndpoint() {
@@ -588,6 +599,63 @@ describe('subscribe deploy persistence', () => {
             [...endpoint.subscribed()[1]].sort(),
             ['Motor.speed', 'Tank.level']
         );
+    });
+
+    it('a node that was moved to another endpoint leaves no subscription in the previous one', async () => {
+        const endpointA = makeEndpoint();
+        const endpointB = makeEndpoint();
+        const Ctor = buildSubscribe((id) => (id === 'epA' ? endpointA : endpointB));
+        const node = new Ctor({ endpoint: 'epA', symbols: editorSymbols, cycleMs: 1000 });
+        await waitForSubscribe(endpointA);
+        await runClose(node, false);
+        assert.deepEqual(endpointA.unsubscribed(), [], 'a deploy alone keeps the subscription');
+
+        // Deploy with the endpoint changed in the editor.
+        const node2 = new Ctor({ endpoint: 'epB', symbols: editorSymbols, cycleMs: 1000 });
+        await waitForSubscribe(endpointB);
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(endpointA.unsubscribed(), ['sub1']);
+        assert.deepEqual(endpointB.unsubscribed(), []);
+
+        // Deploy again without a change: nothing is removed.
+        await runClose(node2, false);
+        new Ctor({ endpoint: 'epB', symbols: editorSymbols, cycleMs: 1000 });
+        await waitForSubscribe(endpointB, 2);
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(endpointA.unsubscribed(), ['sub1']);
+        assert.deepEqual(endpointB.unsubscribed(), []);
+    });
+
+    it('a node whose symbols were all removed in the editor gives up its subscription', async () => {
+        const endpoint = makeEndpoint();
+        const Ctor = buildSubscribe(endpoint);
+        const node = new Ctor({ endpoint: 'ep', symbols: editorSymbols, cycleMs: 1000 });
+        await waitForSubscribe(endpoint);
+        await runClose(node, false);
+
+        const node2 = new Ctor({ endpoint: 'ep', symbols: [], cycleMs: 1000 });
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(endpoint.unsubscribed(), ['sub1']);
+        assert.equal(endpoint.callCount(), 1);
+        assert.equal(node2._status.text, 'waiting for symbols');
+    });
+
+    it('a closed node instance ignores events of the subscription the endpoint kept', async () => {
+        let callback;
+        const endpoint = makeEndpoint();
+        const subscribe = endpoint.subscribe;
+        endpoint.subscribe = async (ownerId, symbols, opts, cb) => {
+            callback = cb;
+            return subscribe(ownerId, symbols, opts, cb);
+        };
+        const Ctor = buildSubscribe(endpoint);
+        const node = new Ctor({ endpoint: 'ep', symbols: editorSymbols, cycleMs: 1000 });
+        await waitForSubscribe(endpoint);
+        assert.equal(node._status.text, 'subscribed 2');
+
+        await runClose(node, false);
+        callback({ type: 'status', state: 'error', text: 'late event' });
+        assert.equal(node._status.text, 'subscribed 2');
     });
 
     it('close with legacy done-only signature keeps runtime state', async () => {
@@ -902,10 +970,19 @@ describe('endpoint resubscribe', () => {
         assert.deepEqual(deleted, []);
         assert.ok(record.nextEstablishRetryAt > Date.now());
 
-        // TIA download happened: DB1.b resolves now -> delete + recreate.
+        // TIA download happened: DB1.b resolves now -> delete + recreate,
+        // as soon as the missing-symbol cache probes DB1 again.
         resolvable = true;
         record.nextEstablishRetryAt = 0;
         await node._retryFailedSubscriptions();
+        assert.equal(created, 1, 'DB1.b is still cached as missing');
+        const realNow = Date.now;
+        Date.now = () => realNow() + MISSING_TTL_MS + 1000;
+        try {
+            await node._retryFailedSubscriptions();
+        } finally {
+            Date.now = realNow;
+        }
         assert.equal(created, 2);
         assert.deepEqual(deleted, [1]);
         assert.equal(record.subscriptionObjectId, 2);

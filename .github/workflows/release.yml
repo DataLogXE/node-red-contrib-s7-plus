@@ -1,0 +1,143 @@
+# Publishes a release to the public repository, to GitHub Releases and to npm.
+#
+# Two repositories:
+#   DataLogXE/node-red-contrib-s7-plus-dev  development repository with the full history.
+#   DataLogXE/node-red-contrib-s7-plus      public repository: one commit "V<version>" per release.
+#
+# Release:  in the development repository set the version in package.json and the date in CHANGELOG.md, then push
+#           the tag V<version> (capital V), e.g.
+#             git tag V0.4.0
+#             git push origin V0.4.0
+#           The tests run on every supported Node.js version. Then the job "mirror" writes the file tree of the tag as
+#           one commit onto main of the public repository and pushes the tag there. That push starts this workflow in
+#           the public repository, whose job "publish" publishes the package to npm and creates the GitHub release
+#           with the changelog section of the version. A version with a suffix (V0.5.0-beta.1) becomes a
+#           pre-release and gets the npm tag "next" instead of "latest".
+# Test run: Actions > Release > Run workflow runs the tests and builds the package. Nothing is published.
+# Repeat:   "Re-run failed jobs" is safe, a version that is already on npm or GitHub is skipped.
+#
+# Setup:
+#   Development repository, secret PUBLIC_REPO_TOKEN: fine-grained token for DataLogXE/node-red-contrib-s7-plus only
+#   with "Contents: Read and write" and "Workflows: Read and write" (the tree contains this file). A push with the
+#   workflow's own GITHUB_TOKEN would not start the public workflow.
+#   npmjs.com, package settings, Trusted publishing: GitHub Actions, DataLogXE / node-red-contrib-s7-plus,
+#   workflow release.yml, "Allow npm publish" ticked. No npm token is stored anywhere.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'V*'
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['20', '22', '24']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Check tag, version and changelog
+        if: github.ref_type == 'tag'
+        run: node scripts/release-notes.js "$TAG"
+      - run: npm test
+      - run: npm pack --dry-run
+
+  mirror:
+    # Development repository, tag push: copy the tagged file tree to the public repository.
+    needs: test
+    if: github.event_name == 'push' && github.repository == 'DataLogXE/node-red-contrib-s7-plus-dev'
+    runs-on: ubuntu-latest
+    env:
+      PUBLIC_REPOSITORY: DataLogXE/node-red-contrib-s7-plus
+      # Files of the development repository that are not published.
+      INTERNAL_FILES: 'Bugfixes_*.md'
+      GIT_AUTHOR_NAME: DataLogXE
+      GIT_AUTHOR_EMAIL: 111972330+DataLogXE@users.noreply.github.com
+      GIT_COMMITTER_NAME: DataLogXE
+      GIT_COMMITTER_EMAIL: 111972330+DataLogXE@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Commit the tagged tree to the public repository
+        shell: bash
+        env:
+          PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PUBLIC_REPO_TOKEN" ]; then
+            echo "::error::Secret PUBLIC_REPO_TOKEN is not set."; exit 1
+          fi
+          git config --global credential.helper ''
+          remote="https://x-access-token:${PUBLIC_REPO_TOKEN}@github.com/${PUBLIC_REPOSITORY}.git"
+          if [ -n "$(git ls-remote --tags "$remote" "refs/tags/$TAG")" ]; then
+            echo "::error::Tag $TAG already exists in $PUBLIC_REPOSITORY."; exit 1
+          fi
+          git rm -r -q --cached --ignore-unmatch -- "$INTERNAL_FILES"
+          tree=$(git write-tree)
+          git fetch -q --no-tags --depth=1 "$remote" main
+          commit=$(git commit-tree "$tree" -p "$(git rev-parse FETCH_HEAD)" -m "$TAG")
+          git push --atomic "$remote" "$commit:refs/heads/main" "$commit:refs/tags/$TAG"
+          echo "Public commit $commit and tag $TAG pushed to $PUBLIC_REPOSITORY."
+
+  publish:
+    # Public repository, tag push: npm package and GitHub release.
+    needs: test
+    if: github.event_name == 'push' && github.repository == 'DataLogXE/node-red-contrib-s7-plus'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # GitHub release
+      id-token: write   # npm trusted publishing
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - name: Publish to npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${TAG#V}
+          name=$(node -p "require('./package.json').name")
+          if [ "$(npm view "$name@$version" version 2>/dev/null || true)" = "$version" ]; then
+            echo "$name@$version is already on npm."; exit 0
+          fi
+          disttag=latest; case "$version" in *-*) disttag=next;; esac
+          npm publish --access public --tag "$disttag"
+      - name: Create the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists."; exit 0
+          fi
+          node scripts/release-notes.js "$TAG" > "$RUNNER_TEMP/notes.md"
+          prerelease=(); case "$TAG" in *-*) prerelease=(--prerelease);; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${prerelease[@]}"

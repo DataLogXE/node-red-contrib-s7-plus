@@ -97,11 +97,24 @@ Writing works the same way: pick the tags, then send the value(s) in `msg.payloa
 - S7-1200/1500 with secure communication (TLS) enabled; symbolic access for optimized and non-optimized blocks
 - Project engineered with TIA Portal ≥ V17
 
+### Supported PLCs
+
+The driver speaks S7CommPlus over TLS only. CPUs without secure PG/HMI communication (older firmware, or projects loaded with TIA Portal < V17) cannot be reached; the connect error then names the firmware requirements below.
+
+| PLC family | Minimum firmware | Tested |
+| --- | --- | --- |
+| S7-1500 (incl. ET 200SP CPUs) | V2.9 | CPU 1511-1 PN V2.9, 6ES7 512-1DM03 V4.1 |
+| S7-1200 | V4.5 | CPU 1211C V4.7 |
+
+No PUT/GET is needed. The CPU must allow secure PG/PC and HMI communication (TIA Portal: *Protection & Security → Connection mechanisms*), and the project must be loaded with TIA Portal ≥ V17.
+
+S7-1200 CPUs do not have the 64-bit datatypes (`LInt`, `ULInt`, `LWord`, `LTime`, `LTOD`, `LDT`), `Date_And_Time` and `S5Time`. All other datatypes in the [data type mapping](#data-type-mapping) work the same on both families. Limits such as tags per read/write request and subscriptions are read from the PLC at connect time (see **S7+ Info**), so the smaller limits of an S7-1200 are respected automatically.
+
 
 
 ## Examples
 
-Example flows live in [examples/](examples/). They target the test data blocks in [plc/s7-1500/](plc/s7-1500/) (S7-1500, optimized access).
+Example flows live in [examples/](examples/). They target the test data blocks in [plc/s7-1500/](plc/s7-1500/) (S7-1500, optimized access). For an S7-1200 use [plc/s7-1200/](plc/s7-1200/) instead: the same blocks without the datatypes the S7-1200 does not have (`LInt`, `ULInt`, `LWord`, `LTime`, `LTOD`, `LDT`, `Date_And_Time`, `S5Time`).
 
 **PLC setup:** import the `DB_*.db` sources and `FB_TestSignalGenerator.scl` from `plc/s7-1500/` into your TIA Portal project. Call `FB_TestSignalGenerator` in the main cycle OB (e.g. OB1) so `DB_TestSignals` is filled with animated test values, then compile and download to the PLC.
 

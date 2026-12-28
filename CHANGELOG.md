@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- S7-1200 support (firmware ≥ V4.5, TIA Portal ≥ V17, secure PG/HMI communication):
+  - TLS handshake offers P-256 (and P-384) in addition to X25519. Every TLS 1.3 server has to support P-256; a CPU without X25519 now completes the handshake via HelloRetryRequest instead of failing. The ClientHello still carries one key share and fits one COTP TPDU (S7-1500 behaviour unchanged).
+  - The COTP TPDU size from the PLC's connection confirm is used for splitting S7CommPlus requests. Previously 1024 bytes were assumed; a PLC that confirms a smaller TPDU now gets correctly sized fragments.
+  - PLC test blocks `plc/s7-1200/` without the datatypes the S7-1200 does not have (`LInt`, `ULInt`, `LWord`, `LTime`, `LTOD`, `LDT`, `Date_And_Time`, `S5Time`).
+  - README section *Supported PLCs* with minimum firmware per family.
+- **S7+ Info**: `msg.payload.connection.tpduSize` (negotiated COTP TPDU size).
+- `live-datatype-rw.js` prints PLC family, firmware, request limits and TPDU size after connecting.
+- `test/scripts/live-resolve-timing.js`: times the symbol resolution of the endpoint against a live PLC and checks the cache behaviour (missing symbol, parallel reads, no periodic re-explore, SymbolCRC check of the PLC, self-heal).
+- `test/scripts/live-program-change.js`: reads symbols cyclically and logs every status change, explore, warning and slow cycle with a timestamp, to watch the endpoint during a TIA download.
+
+### Fixed
+
+- A connect attempt that failed after the TCP connection was open (no answer to `InitSsl`, TLS handshake timeout, no answer to `CreateObject` or to the session setup) did not close that connection. The next attempt opened a new one and the old socket stayed established until Node-RED was restarted. Under a slow or overloaded host each reconnect attempt added one: on a Raspberry Pi 46 such connections filled the connection resources of an S7-1200, which then refused every client. A failed connect now closes its socket, and the transport closes a socket it still holds before it opens a new one.
+- An endpoint that was closed (redeploy, node removed) could still open a connection that nothing closed again: a read, write or subscribe that was running at that moment reconnected on its retry, and a connect that was in flight completed after the close. A closed endpoint now refuses to connect, a connect that completes after the close is disconnected at once, and a disconnect during the TCP connect closes the socket that is being opened.
+- Creating a subscription failed with `Cannot read properties of null (reading 'addAttribute')` for about 3 % of all creates, in phases, although the PLC had created it. The response to `CreateObject` for a subscription carries no object; what follows the object ids is the integrity id of the response, and the decoder took a value whose first byte looks like an attribute, relation or list (e.g. 4520, VLQ `0xA3 0x28`) for a member of an object. The subscription then stayed on the PLC without an owner until the next reconnect. The response is now read without an object, and the object decoder leaves bytes alone that are a member without an object.
+- A subscription that could not be created was retried after up to 5 minutes instead of after 10 s when it had been waiting for a symbol the PLC does not export before: the 10 s polling for that symbol advanced the failure backoff. Waiting for a symbol no longer counts as a failure.
+- A subscribe node that was deleted kept its subscription: the endpoint went on receiving the values from the PLC until it was restarted itself, and the PLC kept the subscription object. The close handler of the node never saw the *removed* flag of Node-RED, which is passed only to a handler that declares two parameters. The same happened without deleting the node when its endpoint was changed in the editor (the subscription stayed in the previous endpoint) or when all its symbols were removed. A node instance that is closed no longer sends or shows events of the subscription the endpoint keeps over a deploy.
+- While a PLC was not reachable, every read or write started a connect attempt of its own, without any waiting time. A PLC that answers but refuses the client (no access, out of connection resources) or the wrong host got a connection and a TLS handshake per read cycle. After a failed attempt only the reconnect timer starts the next one, with its backoff of 1 s doubling to 30 s; calls in between fail at once with the error of the last attempt. A connection that is lost while online is still re-established by the next call at once. Consequence: after a longer outage the values return with the next timer attempt, at most 30 s after the PLC is reachable again, as it always was for subscriptions.
+- A subscription that could not be created was not retried while cyclic reads or writes kept the client busy at every watchdog tick (reads that take most of their cycle time). The retries now queue behind the running operation; only a single long operation such as a full browse is waited for.
+- The PLC protection level was never read: the `GetVarSubstreamed` response decoder did not skip the byte between return value and value (C# reference: `GetVarSubstreamedResponse`), so the level always decoded as empty. Found on an S7-1200 set to *No access (complete protection)*.
+- Reading or writing a symbolic name that does not exist on the PLC no longer explores its DB on every call (about 1 s per read on an S7-1200). The endpoint remembers for 60 s that the PLC did not export the symbol and answers with the same error from the cache. The symbol is probed again after 60 s, after a reconnect, after a detected PLC program change and by an *S7+ Explore* of its DB, so a symbol that is downloaded later is picked up without a redeploy.
+- Reads, writes and subscribes that miss the symbol cache on the same DB at the same time share one explore instead of queueing one each.
+- Reads and writes follow a PLC program change on every firmware. When the PLC answers a resolved symbol with an error, the endpoint no longer interprets the error code: it differs from firmware to firmware, and only two exact codes of the S7-1500 were handled, so on an S7-1200 (FW V4.7) nothing, and on an S7-1500 (FW V4.1) a deleted or retyped variable or a deleted DB, kept failing until the cached address expired. The endpoint now explores the DB of the symbol again and compares. A symbol that resolves differently (other address, SymbolCRC or datatype, or gone) was stale: the access is repeated with the fresh address within the same call and the subscriptions are checked. When nothing changed, the error has another cause and is returned as it is; the same DB and error are verified again after 10 s, doubling up to 5 min, so an error that is not about the address costs no explore per access. Only the "PLC busy" answer during a download (`0xaff48300xxxxff9c`) is not verified. The warning `Stale address on … symbol(s)` names the PLC code and its error number (low 16 bits; observed: `-17` wrong SymbolCRC, `-255` variable deleted or retyped, `-12` DB deleted). Verified with TIA downloads on S7-1200 FW V4.7 and S7-1500 FW V2.9 / V4.1 (variable added, inserted, renamed, retyped, deleted; DB deleted and created again; CPU STOP/RUN) while reading, writing and subscribing.
+- Subscriptions follow a PLC program change. An established subscription kept the addresses it was created with: after a TIA download that retyped, deleted or moved a subscribed variable (or deleted and re-created its DB) the PLC answered the item with an error and sent no more values until the next reconnect or redeploy. The endpoint now checks a subscription when one of its items reports an error and when a read or write detects a changed PLC program: it explores the DBs of the subscription again and recreates it when a symbol resolves differently (new address or SymbolCRC, gone, new). A subscription whose symbols are unchanged is left untouched.
+- A subscription created with a stale address (e.g. PLC loaded while the connection was down) could stay without values until the next reconnect. The PLC reports the stale items once, in the first notification; when that arrived together with the response to `CreateObject`, the endpoint passed it on but did not check the subscription. Seen for 4 of 14 creates on an S7-1500 FW V4.1.
+- A write that is repeated because of a stale address carries only the tags that failed. Previously all tags of the message were written again, including those the PLC had already accepted, so a command bit the PLC program had reset in the meantime was set twice.
+- A subscribed symbol that is downloaded later joins its subscription within about a minute. The retry for symbols the PLC does not export runs every 10 s through the missing-symbol cache instead of with a backoff of up to 5 min, without additional explores.
+- Missing symbols of one DB are re-probed together. A read and a write (or several nodes) that asked for missing symbols of the same DB at different times each triggered their own explore per minute.
+- Nodes that ask for different symbols of one DB right after each other (a subscription, a read and a write at start-up, after a reconnect or after a PLC program change) no longer explore the DB once each. An explore counts as current for 2 s: a symbol of that DB that is not in the cache within this time was not exported and is reported as missing without another explore.
+- After a detected PLC program change missing symbols are re-probed every 10 s for one minute. An explore that ran while the PLC was still being loaded could come back without the symbols of a DB, which then stayed "missing" for 60 s.
+- A subscription the PLC refuses to create with a return value that is not known is retried with freshly resolved addresses instead of the cached ones. The return value in `Subscription create failed (returnValue=0x…)` is printed with all 64 bits.
+
+### Changed
+
+- Protection level *No access (complete protection)* now fails at connect with `CPU: No access (PLC protection level "No access (complete protection)")` instead of a later `CPU: Access denied` while browsing. Read and HMI access keep working as before.
+- A failed TLS start (`InitSsl` or TLS handshake) now reports the TLS error and the requirements (S7-1500 FW ≥ V2.9, S7-1200 FW ≥ V4.5, TIA Portal ≥ V17) instead of a bare `TLS/SSL: Error`.
+- PLC firmware with a patch level in the PAOM string (e.g. `V4.6.1`) is parsed; previously `deviceFamily` / `firmware` stayed empty.
+- Resolved symbols are no longer re-explored every 5 minutes. The PLC checks the SymbolCRC on every read and write; a changed PLC program is answered with an error and the DB is explored again. The periodic re-explore only repeated that check and blocked the connection for the duration of an explore. Still re-resolved after 5 minutes: symbols without a SymbolCRC.
+
 ## [0.3.1] - 2026-11-23
 
 ### Fixed
@@ -94,9 +139,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example flows in `examples/`: read multiple values, write single values and automated read/write verification.
 - PLC test data block sources in `plc/s7-1500/` and generator scripts in `scripts/`.
 
-[Unreleased]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/v0.3.1...HEAD
-[0.3.1]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/v0.1.0...v0.1.1
+[Unreleased]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/V0.4.0...HEAD
+[0.4.0]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/V0.3.1...V0.4.0
+[0.3.1]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/V0.3.0...V0.3.1
+[0.3.0]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/V0.2.0...V0.3.0
+[0.2.0]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/V0.1.1...V0.2.0
+[0.1.1]: https://github.com/DataLogXE/node-red-contrib-s7-plus/compare/v0.1.0...V0.1.1
 [0.1.0]: https://github.com/DataLogXE/node-red-contrib-s7-plus/releases/tag/v0.1.0

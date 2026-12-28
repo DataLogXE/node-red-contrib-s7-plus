@@ -183,6 +183,15 @@ async function main() {
     try { await client.connect(HOST, PASSWORD, '', TIMEOUT_MS, PORT); }
     catch (e) { log('CONNECT FAILED:', e.message); process.exit(2); }
     log('Connected.');
+    try {
+        const info = await client.getSessionInfo({ refreshLimits: false });
+        const { plc, limits, connection } = info;
+        log(`PLC: ${plc.deviceFamily || '?'} ${plc.orderNumber || '?'} ${plc.firmware || '?'}` +
+            ` | tagsPerRead/Write ${limits.tagsPerReadMax}/${limits.tagsPerWriteMax}` +
+            ` | TPDU ${connection.tpduSize}`);
+    } catch (e) {
+        log('Session info unavailable:', e.message);
+    }
 
     const { nodes: roots } = await client.browseRoots();
     const dbRoots = roots.filter(r => r.label.startsWith(DB_PREFIX));

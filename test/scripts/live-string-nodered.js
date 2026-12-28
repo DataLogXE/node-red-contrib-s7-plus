@@ -13,7 +13,7 @@
  * --skip-missing-db skips a DB that is not loaded instead of failing.
  *
  * Usage: node test/scripts/live-string-nodered.js <node-red-url> <plc-ip> [<plc-ip> ...] [--skip-missing-db]
- * Example: node test/scripts/live-string-nodered.js http://raspberrypi01:1880 192.168.178.240 192.168.178.241
+ * Example: node test/scripts/live-string-nodered.js http://localhost:1880 192.168.0.1 192.168.0.2
  */
 
 const BASE = (process.argv[2] || '').replace(/\/$/, '');

@@ -19,6 +19,26 @@ const CTX_OVERRIDE = 'overrideSymbols';
 /** In-process runtime state keyed by subscribe-node id (survives deploy). */
 const runtimeStateByNodeId = new Map();
 
+/** Endpoint that holds the subscription of a subscribe-node id (survives deploy). */
+const endpointByNodeId = new Map();
+
+/**
+ * A redeployed node keeps its subscription in the endpoint so that an
+ * unchanged node costs no delete + create on the PLC. When the node now
+ * uses another endpoint, the subscription in the previous one has no owner
+ * any more and is removed.
+ * @returns {object|undefined} the endpoint an earlier instance of this node used
+ */
+function releasePreviousEndpoint(nodeId, endpoint) {
+    const previous = endpointByNodeId.get(nodeId);
+    if (endpoint) endpointByNodeId.set(nodeId, endpoint);
+    else endpointByNodeId.delete(nodeId);
+    if (previous && previous !== endpoint && typeof previous.unsubscribe === 'function') {
+        Promise.resolve().then(() => previous.unsubscribe(nodeId)).catch(() => { /* endpoint is gone */ });
+    }
+    return previous;
+}
+
 /**
  * Extract the symbolic PLC path from a configured symbol entry. Mirrors the
  * read node's routing: a non-hex address is the symbolic path; otherwise a
@@ -180,6 +200,7 @@ module.exports = function (RED) {
         RED.nodes.createNode(this, config);
         const node = this;
         node.endpoint = RED.nodes.getNode(config.endpoint);
+        const previousEndpoint = releasePreviousEndpoint(node.id, node.endpoint);
         if (!node.endpoint) {
             node.error('Missing s7-plus endpoint configuration');
             return;
@@ -212,6 +233,7 @@ module.exports = function (RED) {
         let lastOwn = { fill: 'grey', shape: 'ring', text: '' };
         let activeSymbols = [];
         let busy = false;
+        let closed = false;
 
         // Last known state per symbol name, used by the resend option.
         // lastSentAt tracks when the symbol was last part of an output message.
@@ -358,6 +380,9 @@ module.exports = function (RED) {
         }
 
         const onEvent = (event) => {
+            // The endpoint keeps the subscription over a deploy; this
+            // instance must not send or show anything once it is closed.
+            if (closed) return;
             if (event.type === 'status') applyStatus(event);
             else if (event.type === 'data') {
                 const msg = buildOutputMsg(event.noti, event.refToName);
@@ -403,6 +428,11 @@ module.exports = function (RED) {
                 node.error(e);
             });
         } else {
+            // The subscription an earlier instance of this node left in the
+            // endpoint has no symbols any more.
+            if (previousEndpoint === node.endpoint) {
+                Promise.resolve().then(() => node.endpoint.unsubscribe(node.id)).catch(() => { /* nothing to remove */ });
+            }
             lastOwn = { fill: 'grey', shape: 'ring', text: 'waiting for symbols' };
             render();
         }
@@ -479,13 +509,22 @@ module.exports = function (RED) {
             }
         });
 
-        node.on('close', (...args) => {
-            const { removed, done } = parseCloseArgs(args);
+        // Two declared parameters: Node-RED passes (removed, done) only to a
+        // close handler of length 2. A handler with a rest parameter has
+        // length 0 and is called without arguments, so a deleted node never
+        // learned that it was removed and left its subscription on the PLC.
+        node.on('close', function (_removed, _done) {
+            const { removed, done } = parseCloseArgs([...arguments]);
+            closed = true;
             stopResendTimer();
             outputQueue.reset();
             if (removed) {
                 clearSubscriptionState(node.id, nodeContext());
-                Promise.resolve(node.endpoint.unsubscribe(node.id)).finally(() => done());
+                endpointByNodeId.delete(node.id);
+                Promise.resolve()
+                    .then(() => node.endpoint.unsubscribe(node.id))
+                    .catch(() => { /* the endpoint is closing as well */ })
+                    .finally(() => done());
             } else {
                 done();
             }
@@ -505,6 +544,9 @@ module.exports.readRuntimeState = readRuntimeState;
 module.exports.persistSubscriptionState = persistSubscriptionState;
 module.exports.clearSubscriptionState = clearSubscriptionState;
 module.exports.parseCloseArgs = parseCloseArgs;
-module.exports._resetRuntimeStateForTests = () => runtimeStateByNodeId.clear();
+module.exports._resetRuntimeStateForTests = () => {
+    runtimeStateByNodeId.clear();
+    endpointByNodeId.clear();
+};
 module.exports.CTX_RUNTIME_ADDS = CTX_RUNTIME_ADDS;
 module.exports.CTX_OVERRIDE = CTX_OVERRIDE;

@@ -209,7 +209,15 @@ describe('endpoint resolve via explore-on-miss', () => {
         await node.resolveAndRead(['DB1.a']);
         exploreCalls = 0;
 
-        await node.resolveAndRead(['DB1.a', 'DB1.b']);
+        // An explore counts as current for a moment (ROOT_FRESH_MS); a
+        // miss after that explores the DB again.
+        const realNow = Date.now;
+        Date.now = () => realNow() + 5000;
+        try {
+            await node.resolveAndRead(['DB1.a', 'DB1.b']);
+        } finally {
+            Date.now = realNow;
+        }
         assert.equal(exploreCalls, 1, 'DB1.b miss must trigger one scoped explore');
     });
 
